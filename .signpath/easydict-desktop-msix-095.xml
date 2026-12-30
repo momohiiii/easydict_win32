@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <msix-file path="Easydict-v0.9.5-x64.msix">
+      <authenticode-sign />
+    </msix-file>
+  </zip-file>
+</artifact-configuration>

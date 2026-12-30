@@ -1,0 +1,154 @@
+name: Build Easydict 0.9.5 Desktop MSIX
+
+on:
+  push:
+    branches: [codex/easydict-095-signing]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  sign-desktop-msix:
+    runs-on: windows-2025
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      MSIX_PUBLISHER: ${{ vars.SIGNPATH_MSIX_PUBLISHER }}
+      MSIX_NAME: Easydict-v0.9.5-x64.msix
+
+    steps:
+      - name: Check signing configuration
+        if: vars.SIGNPATH_MSIX_PUBLISHER != ''
+        shell: pwsh
+        env:
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          foreach ($name in @('MSIX_PUBLISHER', 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG', 'SIGNPATH_API_TOKEN')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Missing signing configuration: $name"
+            }
+          }
+          [System.Security.Cryptography.X509Certificates.X500DistinguishedName]::new($env:MSIX_PUBLISHER) | Out-Null
+
+      - name: Check out Easydict and its submodules
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          global-json-file: dotnet/global.json
+
+      - name: Set up WinApp CLI
+        uses: microsoft/setup-WinAppCli@cc8ea9a08b3ee3db43d5aa6bddda4a0e87d800f7 # v0.1
+
+      - name: Build the Windows x64 MSIX payload
+        shell: pwsh
+        working-directory: dotnet
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $publishDir = './publish-msix/x64'
+          $app = 'src/Easydict.WinUI/Easydict.WinUI.csproj'
+          dotnet restore $app --runtime win-x64 -p:Configuration=Release -p:BuildWorkerOutputs=false -p:EnableInProcLongDocFallback=false
+          dotnet publish $app --configuration Release --runtime win-x64 --self-contained true --no-restore --output $publishDir `
+            -p:Version=0.9.5 -p:Platform=x64 -p:BuildWorkerOutputs=false -p:PublishWorkerOutputs=false `
+            -p:EnableInProcLongDocFallback=false -p:EnableGitHubUpdateCheck=false -p:PublishTrimmed=false `
+            -p:PublishReadyToRun=false -p:WindowsAppSDKSelfContained=false
+
+          foreach ($project in @('Easydict.NativeBridge', 'Easydict.BrowserRegistrar')) {
+            dotnet publish "src/$project/$project.csproj" --configuration Release --runtime win-x64 `
+              --self-contained true --output $publishDir -p:PublishTrimmed=true
+          }
+
+          foreach ($worker in @('LongDoc', 'LocalAi', 'Ocr')) {
+            $project = "Easydict.Workers.$worker"
+            $workerDir = Join-Path $publishDir "workers/$($worker.ToLowerInvariant())"
+            dotnet publish "src/$project/$project.csproj" --configuration Release --runtime win-x64 `
+              --no-self-contained --output $workerDir -p:Platform=x64 -p:PublishTrimmed=false -p:WindowsAppSDKSelfContained=false
+            if (-not (Test-Path -LiteralPath (Join-Path $workerDir "$project.exe") -PathType Leaf)) {
+              throw "Missing worker executable: $project"
+            }
+          }
+
+          ./scripts/Dedupe-WorkerSharedFiles.ps1 -PublishDir $publishDir
+          ./scripts/Extract-DotnetRuntime.ps1 -Rid win-x64 -OutputDir "$publishDir/dotnet"
+
+      - name: Package and validate the unsigned MSIX
+        shell: pwsh
+        working-directory: dotnet
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $package = "msix/$env:MSIX_NAME"
+          ./scripts/Package-Msix.ps1 -Platform x64 -PublishDir ./publish-msix/x64 `
+            -ManifestPath src/Easydict.WinUI/Package.appxmanifest -OutputMsixPath $package `
+            -MsixVersion 0.9.5.0 -Publisher $env:MSIX_PUBLISHER -VerifyTargetsizeIcons
+          $validationArgs = @($package, '--allow-unsigned')
+          if ($env:MSIX_PUBLISHER) {
+            $validationArgs += @('--expected-publisher', $env:MSIX_PUBLISHER)
+          }
+          dotnet run --project tools/MsixValidate -- @validationArgs
+
+      - name: Stage the MSIX for SignPath
+        id: unsigned-package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: easydict-0.9.5-x64-unsigned-msix
+          path: dotnet/msix/${{ env.MSIX_NAME }}
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Record that signing is pending
+        if: vars.SIGNPATH_MSIX_PUBLISHER == ''
+        shell: pwsh
+        run: |
+          'Built and validated an unsigned MSIX. Set SIGNPATH_MSIX_PUBLISHER and the SignPath project settings to enable release signing.' |
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+      - name: Sign the MSIX with SignPath
+        if: vars.SIGNPATH_MSIX_PUBLISHER != ''
+        uses: SignPath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: easydict-desktop-msix-095
+          github-artifact-id: ${{ steps.unsigned-package.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+
+      - name: Verify the signed MSIX and generate its checksum
+        if: vars.SIGNPATH_MSIX_PUBLISHER != ''
+        shell: pwsh
+        working-directory: dotnet
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $package = "../signed/$env:MSIX_NAME"
+          dotnet run --project tools/MsixValidate -- $package --expected-publisher $env:MSIX_PUBLISHER
+          $signTool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" -File |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1
+          if (-not $signTool) {
+            throw 'Windows SDK SignTool is missing.'
+          }
+          & $signTool.FullName verify /pa /v $package
+          $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $env:MSIX_NAME" | Set-Content -LiteralPath ../signed/checksums-sha256.txt -Encoding ascii
+
+      - name: Upload the verified desktop installer
+        if: vars.SIGNPATH_MSIX_PUBLISHER != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: easydict-0.9.5-x64-signed-msix
+          path: |
+            signed/${{ env.MSIX_NAME }}
+            signed/checksums-sha256.txt
+          compression-level: 0
+          if-no-files-found: error

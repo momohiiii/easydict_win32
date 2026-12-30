@@ -28,7 +28,8 @@ param(
 
     [string]$MsixVersion = "",
 
-    [switch]$VerifyTargetsizeIcons
+    [switch]$VerifyTargetsizeIcons,
+    [string]$Publisher = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -115,6 +116,9 @@ try {
     $manifest.Package.Identity.ProcessorArchitecture = $Platform
     if ($MsixVersion) {
         $manifest.Package.Identity.Version = $MsixVersion
+    }
+    if ($Publisher) {
+        $manifest.Package.Identity.Publisher = $Publisher
     }
 
     $settings = New-Object System.Xml.XmlWriterSettings
